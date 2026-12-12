@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Echo Labyrinth</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: #010507; color: #bfefff; font-family: ui-monospace, Menlo, Consolas, monospace; height: 100%; overflow: hidden; }
+  #wrap { display: flex; flex-direction: column; align-items: center; height: 100%; padding: 8px; gap: 6px; }
+  header { text-align: center; }
+  h1 { font-size: 20px; letter-spacing: 4px; color: #5ee7ff; text-shadow: 0 0 12px rgba(94,231,255,.7); }
+  #hud { font-size: 13px; color: #7fb8c9; display: flex; gap: 16px; justify-content: center; flex-wrap: wrap; }
+  #hud b { color: #d9f6ff; }
+  #stage { position: relative; flex: 1; width: 100%; display: flex; align-items: center; justify-content: center; min-height: 0; }
+  canvas { background: #010507; border: 1px solid #123a46; box-shadow: 0 0 40px rgba(0,180,220,.15) inset; touch-action: none; }
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: rgba(1,5,7,.88); text-align: center; padding: 20px; }
+  #overlay h2 { color: #5ee7ff; letter-spacing: 3px; font-size: 26px; }
+  #overlay p { max-width: 520px; line-height: 1.55; font-size: 14px; color: #a8d4e2; }
+  button { background: #04222c; color: #5ee7ff; border: 1px solid #1d6d84; padding: 10px 22px; font: inherit; font-size: 15px; cursor: pointer; letter-spacing: 2px; }
+  button:hover { background: #073342; }
+  #controls { display: none; width: 100%; max-width: 520px; justify-content: space-between; align-items: center; padding: 4px 8px 10px; }
+  .dpad { display: grid; grid-template-columns: 52px 52px 52px; grid-template-rows: 52px 52px 52px; gap: 4px; }
+  .dpad button { padding: 0; font-size: 20px; }
+  .dpad .up { grid-column: 2; } .dpad .left { grid-column: 1; grid-row: 2; }
+  .dpad .right { grid-column: 3; grid-row: 2; } .dpad .down { grid-column: 2; grid-row: 3; }
+  #pingBtn { width: 96px; height: 96px; border-radius: 50%; font-size: 16px; }
+  @media (pointer: coarse) { #controls { display: flex; } }
+  footer { font-size: 11px; color: #4d7c8c; text-align: center; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <header>
+    <h1>ECHO LABYRINTH</h1>
+    <div id="hud">
+      <span>LV <b id="hLevel">1</b>/10</span>
+      <span>TIME <b id="hTime">0:00</b></span>
+      <span>PINGS <b id="hPings">0</b></span>
+      <span>CHARGE <b id="hCharge">●●●</b></span>
+      <span>MAP <b id="hMap">0%</b></span>
+      <span>SCORE <b id="hScore">0</b></span>
+      <span id="hSeed"></span>
+    </div>
+  </header>
+  <div id="stage">
+    <canvas id="game" width="640" height="640"></canvas>
+    <div id="overlay">
+      <h2 id="ovTitle">ECHO LABYRINTH</h2>
+      <p id="ovText">The labyrinth is pitch black. Press <b>SPACE</b> to ping: the sound wave lights up nearby walls for a moment — but something blind is listening, and every ping tells it where you are. Reach the exit. Survive 10 levels.<br><br>Move: WASD / arrows &nbsp;·&nbsp; Ping: SPACE &nbsp;·&nbsp; Sprint: SHIFT</p>
+      <button id="startBtn">ENTER THE DARK</button>
+      <button id="practiceBtn" style="font-size:12px;padding:7px 16px;">PRACTICE (RANDOM SEED)</button>
+    </div>
+  </div>
+  <div id="controls">
+    <div class="dpad">
+      <button class="up" data-dir="up">▲</button>
+      <button class="left" data-dir="left">◀</button>
+      <button class="right" data-dir="right">▶</button>
+      <button class="down" data-dir="down">▼</button>
+    </div>
+    <button id="pingBtn">PING</button>
+  </div>
+  <footer>Daily maze — same seed for everyone today (UTC). Headphones recommended.</footer>
+</div>
+<script>
+'use strict';
+/* Echo Labyrinth — concept & balancing references by Claude Haiku 5.5.
+   Maze: iterative recursive backtracker + 8% braiding. Seed: FNV-1a + mulberry32.
+   Ghost: blind, hears pings, BFS pathfinding, idle/investigate/chase states. */
+
+// ---------- RNG ----------
+function hashStr(s){ let h=2166136261; for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,16777619); } return h>>>0; }
+function mulberry32(a){ return function(){ a|=0; a=a+0x6D2B79F5|0; let t=Math.imul(a^a>>>15,1|a); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }
+
+// ---------- Maze ----------
+function genMaze(cols, rows, rng){
+  // grid of cells; walls as bitmask N=1,E=2,S=4,W=8
+  const cells = new Uint8Array(cols*rows).fill(15);
+  const seen = new Uint8Array(cols*rows);
+  const stack = [0]; seen[0]=1;
+  const DIRS = [[0,-1,1,4],[1,0,2,8],[0,1,4,1],[-1,0,8,2]];
+  while(stack.length){
+    const cur = stack[stack.length-1];
+    const cx = cur%cols, cy = (cur/cols)|0;
+    const opts = [];
+    for(const [dx,dy,bit,opp] of DIRS){
+      const nx=cx+dx, ny=cy+dy;
+      if(nx<0||ny<0||nx>=cols||ny>=rows) continue;
+      const ni = ny*cols+nx;
+      if(!seen[ni]) opts.push([ni,bit,opp]);
+    }
+    if(!opts.length){ stack.pop(); continue; }
+    const [ni,bit,opp] = opts[(rng()*opts.length)|0];
+    cells[cur] &= ~bit; cells[ni] &= ~opp;
+    seen[ni]=1; stack.push(ni);
+  }
+  // braiding: knock out ~8% of remaining internal walls to create loops
+  for(let y=0;y<rows;y++) for(let x=0;x<cols;x++){
+    const i=y*cols+x;
+    if(x<cols-1 && (cells[i]&2) && rng()<0.08){ cells[i]&=~2; cells[i+1]&=~8; }
+    if(y<rows-1 && (cells[i]&4) && rng()<0.08){ cells[i]&=~4; cells[i+cols]&=~1; }
+  }
+  return cells;
+}
+function bfsPath(cells, cols, rows, sx, sy, tx, ty){
+  if(sx===tx && sy===ty) return [];
+  const prev = new Int32Array(cols*rows).fill(-2);
+  const q = [sy*cols+sx]; prev[sy*cols+sx] = -1;
+  const DIRS = [[0,-1,1],[1,0,2],[0,1,4],[-1,0,8]];
+  let head=0;
+  while(head<q.length){
+    const cur=q[head++], cx=cur%cols, cy=(cur/cols)|0;
+    if(cx===tx && cy===ty) break;
+    for(const [dx,dy,bit] of DIRS){
+      if(cells[cur]&bit) continue;
+      const nx=cx+dx, ny=cy+dy;
+      if(nx<0||ny<0||nx>=cols||ny>=rows) continue;
+      const ni=ny*cols+nx;
+      if(prev[ni]!==-2) continue;
+      prev[ni]=cur; q.push(ni);
+    }
+  }
+  const target=ty*cols+tx;
+  if(prev[target]===-2) return null;
+  const path=[]; let cur=target;
+  while(cur!==-1){ path.push([cur%cols,(cur/cols)|0]); cur=prev[cur]; }
+  path.reverse(); path.shift();
+  return path;
+}
+function bfsDist(cells, cols, rows, sx, sy, tx, ty){
+  const p = bfsPath(cells, cols, rows, sx, sy, tx, ty);
+  return p ? p.length : Infinity;
+}
+
+// ---------- Audio (tiny synth, no assets) ----------
+let AC=null;
+function audio(){ if(!AC){ try{ AC=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} } if(AC&&AC.state==='suspended') AC.resume(); return AC; }
+function tone(freq, dur, type, gain, slideTo){
+  const ac=audio(); if(!ac) return;
+  const o=ac.createOscillator(), g=ac.createGain();
+  o.type=type||'sine'; o.frequency.value=freq;
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime+dur);
+  g.gain.setValueAtTime(gain||0.08, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime+dur);
+  o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime+dur);
+}
+
+// ---------- Game state ----------
+const cv=document.getElementById('game'), ctx=cv.getContext('2d');
+const $=id=>document.getElementById(id);
+const MAX_LEVEL=10;
+let G=null;
+
+function newRun(daily){
+  const dateStr=new Date().toISOString().slice(0,10);
+  const seedStr = daily ? dateStr : 'practice-'+Math.random().toString(36).slice(2,9);
+  G={ daily, seedStr, level:0, totalTime:0, totalPings:0, nearMisses:0, caught:false, score:0, over:false };
+  $('hSeed').textContent = daily ? ('Daily '+dateStr) : 'Practice';
+  startLevel(1);
+}
+function startLevel(level){
+  const size=Math.min(11+(level-1)*2, 31);
+  const rng=mulberry32(hashStr(G.seedStr+':'+level));
+  const cells=genMaze(size,size,rng);
+  const exit={x:size-1,y:size-1};
+  // ghost spawns far from start
+  let gx=size-1, gy=0;
+  G.level=level; G.cols=size; G.rows=size; G.cells=cells; G.exit=exit;
+  G.player={x:0.5,y:0.5, stamina:100, sprintCd:0};
+  G.ghost={x:gx+0.5,y:gy+0.5,state:'idle',path:[],repath:0,target:null,searchT:0,pauseT:0,lastPingT:-99,chaseT:0,nearCd:0,visible:0};
+  G.revealed=new Float32Array(size*size);      // wall glow 0..1
+  G.memory=new Uint8Array(size*size);          // ever-seen cells
+  G.waves=[]; G.charge=3; G.chargeT=0; G.pingCd=0; G.levelTime=0; G.shake=0;
+  G.pingRadius = level<=5 ? 5 : 4;
+  G.ghostSpeedBonus = Math.min((level-1)*0.1, 0.6);
+  fitCanvas();
+  updateHud();
+}
+function fitCanvas(){
+  const stage=$('stage').getBoundingClientRect();
+  const s=Math.max(280, Math.min(stage.width-8, stage.height-8, 720));
+  cv.width=s; cv.height=s;
+}
+window.addEventListener('resize', ()=>{ if(G) fitCanvas(); });
+
+// ---------- Input ----------
+const keys={};
+window.addEventListener('keydown',e=>{
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+  keys[e.key.toLowerCase()]=true;
+  if(e.key===' ' && G && !G.over && overlayHidden()) ping();
+});
+window.addEventListener('keyup',e=>{ keys[e.key.toLowerCase()]=false; });
+const touchDir={};
+document.querySelectorAll('.dpad button').forEach(b=>{
+  const d=b.dataset.dir;
+  const on=e=>{ e.preventDefault(); touchDir[d]=true; };
+  const off=e=>{ e.preventDefault(); touchDir[d]=false; };
+  b.addEventListener('touchstart',on,{passive:false}); b.addEventListener('touchend',off);
+  b.addEventListener('mousedown',on); b.addEventListener('mouseup',off); b.addEventListener('mouseleave',off);
+});
+$('pingBtn').addEventListener('click',()=>{ if(G&&!G.over) ping(); });
+function overlayHidden(){ return $('overlay').style.display==='none'; }
+
+// ---------- Ping ----------
+function ping(){
+  if(G.pingCd>0 || G.charge<1) { tone(180,0.08,'square',0.03); return; }
+  G.charge-=1; G.pingCd=0.6; G.totalPings++;
+  const p=G.player;
+  G.waves.push({x:p.x,y:p.y,r:0,max:G.pingRadius});
+  tone(880,0.5,'sine',0.07,440);
+  // reveal cells within radius (euclidean, walls fade by distance)
+  const pcx=Math.floor(p.x), pcy=Math.floor(p.y), R=G.pingRadius;
+  for(let y=Math.max(0,pcy-R);y<=Math.min(G.rows-1,pcy+R);y++)
+    for(let x=Math.max(0,pcx-R);x<=Math.min(G.cols-1,pcx+R);x++){
+      const d=Math.hypot(x-pcx,y-pcy);
+      if(d<=R){ const i=y*G.cols+x; G.revealed[i]=Math.max(G.revealed[i], 1-d/(R+1)); G.memory[i]=1; }
+    }
+  // ghost hears it if path distance <= 14
+  const gh=G.ghost, gcx=Math.floor(gh.x), gcy=Math.floor(gh.y);
+  const dist=bfsDist(G.cells,G.cols,G.rows,gcx,gcy,pcx,pcy);
+  if(dist<=14){
+    let tx=pcx, ty=pcy;
+    if(Math.random()<0.10){ tx=Math.max(0,Math.min(G.cols-1,pcx+((Math.random()*9)|0)-4)); ty=Math.max(0,Math.min(G.rows-1,pcy+((Math.random()*9)|0)-4)); }
+    gh.target={x:tx,y:ty}; gh.lastPingT=G.levelTime; gh.reactT=0.6;
+    gh.state = (gh.state==='idle') ? 'investigate' : 'chase';
+    gh.path=null;
+  }
+  if(Math.hypot(gh.x-p.x,gh.y-p.y)<=R) gh.visible=0.6;
+  updateHud();
+}
+
+// ---------- Movement / collision ----------
+function tryMove(ent, dx, dy, radius){
+  // axis separated, wall checks against cell borders
+  const cells=G.cells, cols=G.cols;
+  let nx=ent.x+dx;
+  {
+    const cy=Math.floor(ent.y), cx=Math.floor(ent.x);
+    if(dx>0 && nx+radius>cx+1 && (cells[cy*cols+cx]&2)) nx=cx+1-radius;
+    if(dx<0 && nx-radius<cx && (cells[cy*cols+cx]&8)) nx=cx+radius;
+    // crossing into neighbour cell: also respect its far wall via clamp below
+    nx=Math.max(radius, Math.min(cols-radius, nx));
+  }
+  ent.x=nx;
+  let ny=ent.y+dy;
+  {
+    const cy=Math.floor(ent.y), cx=Math.floor(ent.x);
+    if(dy>0 && ny+radius>cy+1 && (cells[cy*cols+cx]&4)) ny=cy+1-radius;
+    if(dy<0 && ny-radius<cy && (cells[cy*cols+cx]&1)) ny=cy+radius;
+    ny=Math.max(radius, Math.min(G.rows-radius, ny));
+  }
+  ent.y=ny;
+}
+
+// ---------- Ghost AI ----------
+function ghostUpdate(dt){
+  const gh=G.ghost, p=G.player;
+  const speeds={idle:1.8, investigate:2.8, chase:3.4};
+  let speed=speeds[gh.state]+G.ghostSpeedBonus;
+  if(gh.visible>0) gh.visible-=dt;
+  if(gh.reactT>0){ gh.reactT-=dt; return; }
+  if(gh.pauseT>0){ gh.pauseT-=dt; return; }
+
+  const sincePing=G.levelTime-gh.lastPingT;
+  const tLose = G.level>=7 ? 5 : 8;
+  if(gh.state==='chase'){
+    gh.chaseT+=dt;
+    if(sincePing>tLose || gh.chaseT>12){ gh.state='investigate'; gh.searchT=3; gh.chaseT=0; gh.path=null; }
+  } else gh.chaseT=0;
+
+  if(gh.state==='idle'){
+    if(!gh.path || !gh.path.length){
+      if(Math.random()<0.3){ gh.pauseT=1+Math.random()*2; return; }
+      const tx=(Math.random()*G.cols)|0, ty=(Math.random()*G.rows)|0;
+      gh.path=bfsPath(G.cells,G.cols,G.rows,Math.floor(gh.x),Math.floor(gh.y),tx,ty)||[];
+    }
+  } else if(gh.state==='investigate' || gh.state==='chase'){
+    gh.repath-=dt;
+    if((!gh.path || !gh.path.length || gh.repath<=0) && gh.target){
+      gh.path=bfsPath(G.cells,G.cols,G.rows,Math.floor(gh.x),Math.floor(gh.y),gh.target.x,gh.target.y)||[];
+      gh.repath=0.25;
+    }
+    if(gh.target && Math.floor(gh.x)===gh.target.x && Math.floor(gh.y)===gh.target.y && (!gh.path||!gh.path.length)){
+      if(gh.state==='chase' && sincePing>2){ gh.state='investigate'; gh.searchT=3; }
+      if(gh.state==='investigate'){
+        gh.searchT-=dt;
+        if(gh.searchT<=0){ gh.state='idle'; gh.target=null; gh.path=[]; }
+        else if(!gh.path || !gh.path.length){
+          const tx=Math.max(0,Math.min(G.cols-1,Math.floor(gh.x)+((Math.random()*7)|0)-3));
+          const ty=Math.max(0,Math.min(G.rows-1,Math.floor(gh.y)+((Math.random()*7)|0)-3));
+          gh.path=bfsPath(G.cells,G.cols,G.rows,Math.floor(gh.x),Math.floor(gh.y),tx,ty)||[];
+          if(Math.random()<0.4) gh.pauseT=0.5+Math.random()*0.5; // listening
+        }
+      }
+    }
+  }
+
+  if(gh.path && gh.path.length){
+    const [tx,ty]=gh.path[0];
+    const wx=tx+0.5, wy=ty+0.5;
+    const dx=wx-gh.x, dy=wy-gh.y, d=Math.hypot(dx,dy);
+    const step=speed*dt;
+    if(d<=step){ gh.x=wx; gh.y=wy; gh.path.shift(); }
+    else { gh.x+=dx/d*step; gh.y+=dy/d*step; }
+  }
+
+  const pd=Math.hypot(gh.x-p.x, gh.y-p.y);
+  if(pd<2.2) G.shake=Math.max(G.shake,(2.2-pd)*3);
+  if(pd<=2 && gh.nearCd<=0 && pd>0.6){ G.nearMisses++; gh.nearCd=5; tone(1200,0.15,'sine',0.04,1800); }
+  if(gh.nearCd>0) gh.nearCd-=dt;
+  if(pd<=0.6) gameOver(false);
+}
+
+// ---------- Update ----------
+function update(dt){
+  if(!G || G.over || !overlayHidden()) return;
+  G.levelTime+=dt; G.totalTime+=dt;
+  if(G.pingCd>0) G.pingCd-=dt;
+  if(G.charge<3){ G.chargeT+=dt; if(G.chargeT>=2.5){ G.charge=Math.min(3,G.charge+1); G.chargeT=0; updateHud(); } }
+  // reveal fade: hold then decay (~2.5s total)
+  for(let i=0;i<G.revealed.length;i++) if(G.revealed[i]>0) G.revealed[i]=Math.max(0,G.revealed[i]-dt*0.45);
+  for(const w of G.waves) w.r+=dt*9;
+  G.waves=G.waves.filter(w=>w.r<w.max+0.5);
+  if(G.shake>0) G.shake=Math.max(0,G.shake-dt*8);
+
+  const p=G.player;
+  let mx=0,my=0;
+  if(keys['a']||keys['arrowleft']||touchDir.left) mx-=1;
+  if(keys['d']||keys['arrowright']||touchDir.right) mx+=1;
+  if(keys['w']||keys['arrowup']||touchDir.up) my-=1;
+  if(keys['s']||keys['arrowdown']||touchDir.down) my+=1;
+  const sprint=(keys['shift']) && p.stamina>0 && (mx||my);
+  if(sprint){ p.stamina=Math.max(0,p.stamina-25*dt); p.sprintCd=1; }
+  else { if(p.sprintCd>0) p.sprintCd-=dt; else p.stamina=Math.min(100,p.stamina+20*dt); }
+  if(mx||my){
+    const len=Math.hypot(mx,my), sp=(sprint?5.5:4.0)*dt;
+    tryMove(p, mx/len*sp, my/len*sp, 0.28);
+    // faint self-reveal so you can see your own cell edges
+    const i=Math.floor(p.y)*G.cols+Math.floor(p.x);
+    G.revealed[i]=Math.max(G.revealed[i],0.35); G.memory[i]=1;
+  }
+
+  ghostUpdate(dt);
+  if(G.over) return;
+
+  // exit beacon beep grows louder when close
+  const ed=Math.hypot(G.exit.x+0.5-p.x, G.exit.y+0.5-p.y);
+  G.beepT=(G.beepT||0)-dt;
+  if(ed<6 && G.beepT<=0){ tone(1560,0.07,'sine',0.02+0.05*(1-ed/6)); G.beepT=0.4+ed*0.18; }
+
+  if(Math.floor(p.x)===G.exit.x && Math.floor(p.y)===G.exit.y){
+    tone(660,0.4,'sine',0.08,1320);
+    if(G.level>=MAX_LEVEL) gameOver(true);
+    else { G.score=calcScore(G.level); startLevel(G.level+1); }
+  }
+  updateHud();
+}
+function calcScore(levelsDone){
+  const par=45*Math.max(levelsDone,1);
+  let s=500*levelsDone + 10*Math.max(0,par-G.totalTime) - 25*G.totalPings + 50*G.nearMisses;
+  if(!G.caught && levelsDone>=MAX_LEVEL) s+=200;
+  if(!G.daily) s*=0.5;
+  return Math.max(0,Math.round(s));
+}
+function gameOver(won){
+  G.over=true; G.caught=!won;
+  G.score=calcScore(won?MAX_LEVEL:G.level-1);
+  tone(won?880:220, won?0.8:1.0, 'sine', 0.1, won?1760:55);
+  $('ovTitle').textContent = won ? 'YOU ESCAPED THE DEEP' : 'IT HEARD YOU';
+  $('ovText').innerHTML =
+    (won ? 'All 10 levels cleared.' : 'Caught on level '+G.level+' of 10.')+
+    '<br><br>Score: <b>'+G.score+'</b> &nbsp;·&nbsp; Time: '+fmtTime(G.totalTime)+
+    ' &nbsp;·&nbsp; Pings: '+G.totalPings+' &nbsp;·&nbsp; Near misses: '+G.nearMisses+
+    '<br>'+(G.daily?'Daily seed '+G.seedStr:'Practice run (score ×0.5)');
+  $('startBtn').textContent='PLAY AGAIN (DAILY)';
+  $('overlay').style.display='flex';
+  updateHud();
+}
+function fmtTime(t){ const m=(t/60)|0, s=(t%60)|0; return m+':'+String(s).padStart(2,'0'); }
+function updateHud(){
+  if(!G) return;
+  $('hLevel').textContent=G.level;
+  $('hTime').textContent=fmtTime(G.totalTime);
+  $('hPings').textContent=G.totalPings;
+  $('hCharge').textContent='●'.repeat(Math.max(0,G.charge))+'○'.repeat(Math.max(0,3-G.charge));
+  $('hScore').textContent=G.over?G.score:calcScore(Math.max(0,G.level-1));
+}
+
+// ---------- Render ----------
+function draw(){
+  ctx.fillStyle='#010507'; ctx.fillRect(0,0,cv.width,cv.height);
+  if(!G) return;
+  const cell=cv.width/G.cols;
+  ctx.save();
+  if(G.shake>0) ctx.translate((Math.random()-0.5)*G.shake,(Math.random()-0.5)*G.shake);
+
+  // memory outline (dim) + revealed walls (cyan glow)
+  for(let y=0;y<G.rows;y++) for(let x=0;x<G.cols;x++){
+    const i=y*G.cols+x, walls=G.cells[i];
+    const glow=G.revealed[i], mem=G.memory[i];
+    if(!mem && glow<=0) continue;
+    const px=x*cell, py=y*cell;
+    if(mem){ ctx.fillStyle='rgba(27,42,58,0.55)'; ctx.fillRect(px,py,cell,cell); }
+    const a=Math.max(glow, mem?0.30:0);
+    ctx.strokeStyle='rgba(94,231,255,'+a.toFixed(3)+')';
+    ctx.lineWidth=Math.max(1.5,cell*0.09);
+    ctx.beginPath();
+    if(walls&1){ ctx.moveTo(px,py); ctx.lineTo(px+cell,py); }
+    if(walls&2){ ctx.moveTo(px+cell,py); ctx.lineTo(px+cell,py+cell); }
+    if(walls&4){ ctx.moveTo(px,py+cell); ctx.lineTo(px+cell,py+cell); }
+    if(walls&8){ ctx.moveTo(px,py); ctx.lineTo(px,py+cell); }
+    ctx.stroke();
+  }
+  // exit (only glows when revealed/memory, else faint pulse when close)
+  const ei=G.exit.y*G.cols+G.exit.x;
+  const ed=Math.hypot(G.exit.x+0.5-G.player.x,G.exit.y+0.5-G.player.y);
+  const ea=Math.max(G.revealed[ei], G.memory[ei]?0.85:0, ed<6?0.35+0.25*Math.sin(performance.now()/200):0.16);
+  {
+    ctx.fillStyle='rgba(255,209,102,'+ea.toFixed(3)+')';
+    const ex=(G.exit.x+0.5)*cell, ey=(G.exit.y+0.5)*cell, r=cell*0.34;
+    ctx.beginPath(); ctx.moveTo(ex,ey-r); ctx.lineTo(ex+r,ey); ctx.lineTo(ex,ey+r); ctx.lineTo(ex-r,ey); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='rgba(255,209,102,'+Math.max(ea,0.5).toFixed(3)+')';
+    ctx.font='bold '+Math.max(10,cell*0.34)+'px ui-monospace, monospace';
+    ctx.textAlign='center';
+    ctx.fillText('EXIT', ex, ey-r-4);
+  }
+  // ping waves
+  for(const w of G.waves){
+    ctx.strokeStyle='rgba(94,231,255,'+Math.max(0,0.55*(1-w.r/(w.max+0.5))).toFixed(3)+')';
+    ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(w.x*cell,w.y*cell,w.r*cell,0,Math.PI*2); ctx.stroke();
+  }
+  // ghost (visible briefly after ping, or as dread when very close)
+  const gh=G.ghost, pd=Math.hypot(gh.x-G.player.x,gh.y-G.player.y);
+  const ga=Math.max(gh.visible>0?Math.min(1,gh.visible*2):0, pd<1.6?0.35:0);
+  if(ga>0){
+    const gx=gh.x*cell, gy=gh.y*cell, r=cell*0.34;
+    ctx.fillStyle='rgba(255,70,90,'+(ga*0.85).toFixed(3)+')';
+    ctx.beginPath(); ctx.arc(gx,gy-r*0.3,r,Math.PI,0); ctx.lineTo(gx+r,gy+r); ctx.lineTo(gx+r*0.5,gy+r*0.6); ctx.lineTo(gx,gy+r); ctx.lineTo(gx-r*0.5,gy+r*0.6); ctx.lineTo(gx-r,gy+r); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='rgba(0,0,0,'+ga.toFixed(3)+')';
+    ctx.beginPath(); ctx.arc(gx-r*0.35,gy-r*0.35,r*0.14,0,Math.PI*2); ctx.arc(gx+r*0.35,gy-r*0.35,r*0.14,0,Math.PI*2); ctx.fill();
+  }
+  // player
+  const p=G.player;
+  const grad=ctx.createRadialGradient(p.x*cell,p.y*cell,0,p.x*cell,p.y*cell,cell*1.6);
+  grad.addColorStop(0,'rgba(140,240,255,0.35)'); grad.addColorStop(1,'rgba(140,240,255,0)');
+  ctx.fillStyle=grad; ctx.fillRect((p.x-1.6)*cell,(p.y-1.6)*cell,cell*3.2,cell*3.2);
+  ctx.fillStyle='#d9f6ff';
+  ctx.beginPath(); ctx.arc(p.x*cell,p.y*cell,cell*0.22,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+  drawMinimap();
+}
+// Minimap: the map that fills as you go (Haiku reference: 160px, memory alpha, exit star).
+function drawMinimap(){
+  if(!G) return;
+  const S=Math.min(170, cv.width*0.30), x0=cv.width-S-10, y0=10, mc=S/G.cols;
+  ctx.fillStyle='rgba(11,15,26,0.82)'; ctx.fillRect(x0-4,y0-4,S+8,S+22);
+  ctx.strokeStyle='rgba(94,231,255,0.45)'; ctx.lineWidth=1; ctx.strokeRect(x0-4,y0-4,S+8,S+22);
+  let known=0;
+  for(let y=0;y<G.rows;y++) for(let x=0;x<G.cols;x++){
+    const i=y*G.cols+x;
+    if(!G.memory[i] && G.revealed[i]<=0) continue;
+    known++;
+    ctx.fillStyle='rgba(27,42,58,0.9)'; ctx.fillRect(x0+x*mc,y0+y*mc,mc,mc);
+    ctx.strokeStyle='rgba(90,169,200,'+Math.max(0.35,G.revealed[i]).toFixed(3)+')';
+    const walls=G.cells[i], px=x0+x*mc, py=y0+y*mc;
+    ctx.beginPath();
+    if(walls&1){ ctx.moveTo(px,py); ctx.lineTo(px+mc,py); }
+    if(walls&2){ ctx.moveTo(px+mc,py); ctx.lineTo(px+mc,py+mc); }
+    if(walls&4){ ctx.moveTo(px,py+mc); ctx.lineTo(px+mc,py+mc); }
+    if(walls&8){ ctx.moveTo(px,py); ctx.lineTo(px,py+mc); }
+    ctx.stroke();
+  }
+  // exit star, always marked on the map
+  const ex=x0+(G.exit.x+0.5)*mc, ey=y0+(G.exit.y+0.5)*mc;
+  ctx.fillStyle='#ffd166';
+  ctx.beginPath();
+  for(let k=0;k<10;k++){ const r=k%2?3:7, a=-Math.PI/2+k*Math.PI/5; const vx=ex+Math.cos(a)*r, vy=ey+Math.sin(a)*r; k?ctx.lineTo(vx,vy):ctx.moveTo(vx,vy); }
+  ctx.closePath(); ctx.fill();
+  if(G.ghost.visible>0){ ctx.fillStyle='rgba(255,77,109,0.9)'; ctx.beginPath(); ctx.arc(x0+G.ghost.x*mc,y0+G.ghost.y*mc,3.5,0,Math.PI*2); ctx.fill(); }
+  ctx.fillStyle='#ffffff'; ctx.beginPath(); ctx.arc(x0+G.player.x*mc,y0+G.player.y*mc,3.5,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#7fd6ff'; ctx.font='bold 11px ui-monospace, monospace'; ctx.textAlign='left';
+  ctx.fillText('MAP '+Math.round(100*known/(G.cols*G.rows))+'%', x0, y0+S+14);
+  const hm=$('hMap'); if(hm) hm.textContent=Math.round(100*known/(G.cols*G.rows))+'%';
+}
+
+// ---------- Screenshot scenes (?shot=start|play|end&seed=N) ----------
+// Real play, steered by a BFS autopilot toward the exit with periodic pings, then frozen.
+let shotFrozen=false;
+function stageShot(name, seed){
+  $('overlay').style.display='none';
+  G={ daily:false, seedStr:'shot-'+seed, level:0, totalTime:0, totalPings:0, nearMisses:0, caught:false, score:0, over:false };
+  $('hSeed').textContent='Seed '+seed;
+  startLevel(name==='end'?4:2);
+  const seconds = name==='start' ? 6 : name==='end' ? 55 : 34;
+  const dt=1/30;
+  for(let t=0;t<seconds && !G.over;t+=dt){
+    const p=G.player;
+    const path=bfsPath(G.cells,G.cols,G.rows,Math.floor(p.x),Math.floor(p.y),G.exit.x,G.exit.y);
+    for(const k in keys) keys[k]=false;
+    if(path && path.length){
+      const [tx,ty]=path[0], dx=tx+0.5-p.x, dy=ty+0.5-p.y;
+      if(Math.abs(dx)>0.08) keys[dx>0?'d':'a']=true;
+      else if(Math.abs(dy)>0.08) keys[dy>0?'s':'w']=true;
+    }
+    if(Math.floor(t*2)!==Math.floor((t-dt)*2) && G.charge>0) ping();
+    update(dt);
+  }
+  if(name!=='start' && !G.over && G.charge>0) ping();
+  shotFrozen=true;
+  updateHud(); draw();
+}
+
+// ---------- Loop ----------
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now;
+  if(!shotFrozen){ update(dt); draw(); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+$('startBtn').addEventListener('click',()=>{ audio(); $('overlay').style.display='none'; newRun(true); });
+$('practiceBtn').addEventListener('click',()=>{ audio(); $('overlay').style.display='none'; newRun(false); });
+{
+  const q=new URLSearchParams(location.search);
+  if(q.has('shot')) stageShot(q.get('shot')||'play', q.get('seed')||'1');
+}
+</script>
+</body>
+</html>
